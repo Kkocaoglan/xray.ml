@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pt
+*.pth
+runs/
+reports/*.csv
+reports/*.png
+data/
+models/*
+!models/registry.yaml
+.venv/
+.env
