@@ -1,11 +1,24 @@
-# xray-ml
+# Minimal Wrist Fracture Classifier (GPU-ready)
 
-## Hızlı Başlangıç (Colab, 1 hücre)
-```python
-from google.colab import drive; drive.mount('/content/drive')
-!git clone https://github.com/<senin-kullanici>/xray-ml.git /content/xray-ml
-%cd /content/xray-ml
-!bash scripts/quickstart_colab.sh          # sadece kurulum
-# !bash scripts/quickstart_colab.sh --pretrain   # opsiyonel: MURA pretrain
+## Kurulum (GPU otomatik)
+```bash
+python -m venv .venv && source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+bash scripts/install_torch_gpu.sh auto   # cu121 varsa CUDA'lı torch kurar, yoksa CPU wheel
+make check
+```
+
+## Çalıştırma
+```bash
+make run
+```
+veya
+```bash
+MODEL_PATH=models/mura_d121_img320_auc0762_f1_val0748_20250913.pt python app.py
+```
+
+## Notlar
+- Torch/torchvision requirements.txt içinden çıkarıldı. CUDA kurulumu için `scripts/install_torch_gpu.sh` kullanın.
+- `app.py` GPU var ise otomatik `cuda` kullanır, `autocast` ve `inference_mode` ile hızlı ve stabil çalışır.
 
 
