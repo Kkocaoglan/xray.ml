@@ -1,6 +1,0 @@
-xray:
-  mura_pretrain_v1:
-    path: drive://xray-ml-checkpoints/mura_all_pretrained.pt
-    auc: 0.95
-    date: 2025-09-12
-    notes: DenseNet121 img320, CLAHE+EMA
