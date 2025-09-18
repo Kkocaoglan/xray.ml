@@ -1,19 +1,20 @@
-# --- App / UI ---
+# Core
+numpy==1.26.4
+torch==2.3.1+cu121
+torchvision==0.18.1+cu121
+timm==0.9.16
+scikit-learn==1.4.2
+opencv-python==4.9.0.80
+Pillow==10.3.0
+
+# Eval & plots
+matplotlib==3.8.4
+
+# App
 gradio==4.44.0
-
-# --- Core deps ---
-numpy>=1.24,<2.0
-opencv-python==4.10.0.84
-pillow==10.4.0
-matplotlib>=3.8,<3.9
-
-# --- API / server (Gradio bağımlılıkları ile uyumlu) ---
-fastapi>=0.110,<0.114
-pydantic>=2.6,<2.10
-uvicorn>=0.29,<0.33
-
-# --- ML utils ---
-scikit-learn>=1.3,<1.6
-
-# DİKKAT: torch/torchvision buradan kaldırıldı. GPU için scripts/install_torch_gpu.sh kullan.
-
+fastapi==0.112.2
+starlette==0.38.2
+uvicorn[standard]==0.30.6
+orjson==3.10.7
+pydantic==2.8.2
+pydantic-core==2.20.1

@@ -1,205 +1,142 @@
-# src/train.py
-import argparse, time, math
+import argparse, os, random
 from pathlib import Path
+import torch, torch.nn as nn, torch.optim as optim
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+import timm
 
-import torch, torch.nn as nn
-from torch.utils.data import DataLoader, WeightedRandomSampler
-from torchvision import datasets, transforms, models
-from sklearn.metrics import classification_report, confusion_matrix, f1_score, roc_auc_score
-import numpy as np
+IMNET_MEAN=[0.485,0.456,0.406]; IMNET_STD=[0.229,0.224,0.225]
 
-def get_transforms(img_size=384):
-    train_tf = transforms.Compose([
-        transforms.Grayscale(num_output_channels=3),
-        transforms.RandomResizedCrop(img_size, scale=(0.8, 1.0)),
+def get_args():
+    p=argparse.ArgumentParser()
+    p.add_argument("--data_root", type=str, required=True)
+    p.add_argument("--backbone", type=str, default="efficientnet_b3")
+    p.add_argument("--num_classes", type=int, default=2)
+    p.add_argument("--img_size", type=int, default=380)
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--batch_size", type=int, default=8)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--weight_decay", type=float, default=1e-4)
+    p.add_argument("--num_workers", type=int, default=2)
+    p.add_argument("--freeze_backbone_epochs", type=int, default=1)
+    p.add_argument("--amp", action="store_true")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--ckpt", type=str, default="/content/models/model.pt")
+    p.add_argument("--resume_ckpt", type=str, default=None)
+    p.add_argument("--patience", type=int, default=4)
+    return p.parse_args()
+
+def set_seed(s): random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+
+def build_tfms(sz):
+    to3 = transforms.Grayscale(num_output_channels=3)
+    train = transforms.Compose([
+        transforms.Resize(int(sz*1.1)),
+        transforms.RandomResizedCrop(sz, scale=(0.8,1.0)),
         transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomRotation(10),
-        transforms.ColorJitter(brightness=0.10, contrast=0.10),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225]),
+        transforms.RandomRotation(7),
+        transforms.RandomPerspective(0.10, p=0.3),
+        transforms.ColorJitter(0.12,0.12),
+        to3, transforms.ToTensor(), transforms.Normalize(IMNET_MEAN, IMNET_STD),
     ])
-    eval_tf = transforms.Compose([
-        transforms.Grayscale(num_output_channels=3),
-        transforms.Resize(int(img_size*1.15)),
-        transforms.CenterCrop(img_size),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225]),
+    val = transforms.Compose([
+        transforms.Resize(sz), transforms.CenterCrop(sz),
+        to3, transforms.ToTensor(), transforms.Normalize(IMNET_MEAN, IMNET_STD),
     ])
-    return train_tf, eval_tf
+    return train, val
 
-def build_model(backbone="densenet121", num_classes=1):
-    if backbone.lower() == "densenet121":
-        try:
-            weights = models.DenseNet121_Weights.DEFAULT
-        except Exception:
-            weights = None
-        m = models.densenet121(weights=weights)
-        in_f = m.classifier.in_features
-        m.classifier = nn.Linear(in_f, 1 if num_classes == 1 else num_classes)
-        return m
-    elif backbone.lower() == "resnet50":
-        try:
-            weights = models.ResNet50_Weights.DEFAULT
-        except Exception:
-            weights = None
-        m = models.resnet50(weights=weights)
-        in_f = m.fc.in_features
-        m.fc = nn.Linear(in_f, 1 if num_classes == 1 else num_classes)
-        return m
-    else:
-        raise ValueError("Desteklenen backbone: densenet121 | resnet50")
+def build_model(name, num_classes): return timm.create_model(name, pretrained=True, num_classes=num_classes)
 
-def epoch_run(model, loader, device, criterion, optimizer=None, scaler=None, num_classes=1):
-    train_mode = optimizer is not None
-    model.train() if train_mode else model.eval()
-    tot_loss = 0.0
-    y_true, y_prob = [], []
+def load_extra(model, path):
+    if not path: return
+    p=Path(path); 
+    if not p.exists(): raise FileNotFoundError(f"resume_ckpt yok: {path}")
+    print(f"[INFO] Yükleniyor: {p}")
+    obj=torch.load(str(p), map_location="cpu", weights_only=False)
+    state=obj.get("state_dict", obj) if isinstance(obj, dict) else obj
+    clean={}
+    for k,v in state.items():
+        if k.startswith("module."): k=k[7:]
+        if k.startswith("model."):  k=k[6:]
+        clean[k]=v
+    model.load_state_dict(clean, strict=False)
 
-    for images, labels in loader:
-        images = images.to(device, non_blocking=True)
-        labels = (labels.float() if num_classes == 1 else labels).to(device)
+def freeze_backbone(model, freeze):
+    head=("classifier","fc","head")
+    for n,p in model.named_parameters():
+        p.requires_grad = (any(h in n for h in head)) or (not freeze)
 
-        if train_mode:
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast('cuda'):
-                logits = model(images).squeeze(1) if num_classes == 1 else model(images)
-                loss = criterion(logits, labels if num_classes > 1 else labels)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            with torch.no_grad(), torch.amp.autocast('cuda'):
-                logits = model(images).squeeze(1) if num_classes == 1 else model(images)
-                loss = criterion(logits, labels if num_classes > 1 else labels)
+def run():
+    args=get_args(); set_seed(args.seed)
+    tr_tfm, va_tfm = build_tfms(args.img_size)
+    root=Path(args.data_root)
+    train_ds=datasets.ImageFolder(str(root/"train"), transform=tr_tfm)
+    val_dir=root/"val"
+    if not val_dir.is_dir() and (root/"valid").is_dir(): val_dir=root/"valid"
+    val_ds=datasets.ImageFolder(str(val_dir), transform=va_tfm)
 
-        tot_loss += loss.detach().item() * images.size(0)
+    print(f"[INFO] classes: {train_ds.classes}")
+    print(f"[INFO] #train={len(train_ds)} | #val={len(val_ds)}")
 
-        with torch.no_grad():
-            if num_classes == 1:
-                probs = torch.sigmoid(logits).detach().cpu().numpy()
-                y_prob.extend(probs.tolist())
-                y_true.extend(labels.detach().cpu().numpy().tolist())
+    train_ld=DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,  num_workers=args.num_workers, pin_memory=True)
+    val_ld  =DataLoader(val_ds,   batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=True)
+
+    dev="cuda" if torch.cuda.is_available() else "cpu"
+    model=build_model(args.backbone, args.num_classes).to(dev)
+    if args.resume_ckpt: load_extra(model, args.resume_ckpt)
+
+    # class weights
+    cnt=[0]*args.num_classes
+    for _,y in train_ds.samples: cnt[y]+=1
+    tot=sum(cnt); inv=[tot/max(c,1) for c in cnt]
+    w=torch.tensor(inv, dtype=torch.float32, device=dev)
+
+    crit=nn.CrossEntropyLoss(label_smoothing=0.05, weight=w)
+    opt =optim.AdamW(filter(lambda p:p.requires_grad, model.parameters()), lr=args.lr, weight_decay=args.weight_decay)
+    sch =optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+    scaler=torch.cuda.amp.GradScaler(enabled=(args.amp and dev=="cuda"))
+
+    best=0.0; best_p=Path(args.ckpt); last_p=best_p.with_name(best_p.stem+"_last.pt")
+    best_p.parent.mkdir(parents=True, exist_ok=True)
+    no_imp=0
+
+    for e in range(args.epochs):
+        print(f"\n===== Epoch {e+1}/{args.epochs} =====")
+        freeze_backbone(model, e < args.freeze_backbone_epochs)
+        # train
+        model.train(); tl=0.0; tr=0; seen=0
+        for x,y in train_ld:
+            x,y=x.to(dev,non_blocking=True), y.to(dev,non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            if scaler.is_enabled():
+                with torch.cuda.amp.autocast():
+                    out=model(x); loss=crit(out,y)
+                scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
             else:
-                probs = torch.softmax(logits, dim=1)[:, 1].detach().cpu().numpy()
-                y_prob.extend(probs.tolist())
-                y_true.extend(labels.detach().cpu().numpy().tolist())
+                out=model(x); loss=crit(out,y); loss.backward(); opt.step()
+            tl+=loss.item()*x.size(0); tr+=(out.argmax(1)==y).sum().item(); seen+=x.size(0)
+        tl/=max(1,seen); ta=tr/max(1,seen)
+        print(f"[TRAIN] loss={tl:.4f} acc={ta:.4f}")
 
-    avg_loss = tot_loss / max(1, len(loader.dataset))
-    y_true = np.array(y_true); y_prob = np.array(y_prob)
-    y_pred = (y_prob >= 0.5).astype(int)
+        # val
+        model.eval(); vl=0.0; vr=0; vs=0
+        with torch.no_grad():
+            for x,y in val_ld:
+                x,y=x.to(dev), y.to(dev)
+                o=model(x); l=crit(o,y)
+                vl+=l.item()*x.size(0); vr+=(o.argmax(1)==y).sum().item(); vs+=x.size(0)
+        vl/=max(1,vs); va=vr/max(1,vs); sch.step()
+        print(f"[VAL]   loss={vl:.4f} acc={va:.4f} | lr={sch.get_last_lr()[0]:.2e}")
 
-    f1 = f1_score(y_true, y_pred, zero_division=0)
-    try:
-        auc = roc_auc_score(y_true, y_prob)
-    except Exception:
-        auc = float("nan")
-    return avg_loss, f1, auc, (y_true, y_pred, y_prob)
+        torch.save(model.state_dict(), str(last_p))
+        if va >= best:
+            best=va; no_imp=0; torch.save(model.state_dict(), str(best_p))
+            print(f"[INFO] best↗ {best:.4f} -> {best_p}")
+        else:
+            no_imp+=1
+            if no_imp>=args.patience:
+                print(f"[EARLY STOP] patience={args.patience}")
+                break
+    print(f"\n[DONE] best_acc={best:.4f} | best={best_p} | last={last_p}")
 
-def best_threshold_for_f1(y_true, y_prob):
-    # 0.05 adımlarla F1 taraması
-    thr, best_f1 = 0.5, 0.0
-    for t in np.linspace(0.05, 0.95, 19):
-        f1 = f1_score(y_true, (y_prob>=t).astype(int), zero_division=0)
-        if f1 > best_f1:
-            best_f1, thr = f1, t
-    return thr, best_f1
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--data_root", type=str, default="data/fracture")
-    ap.add_argument("--backbone", type=str, default="densenet121")
-    ap.add_argument("--num_classes", type=int, default=1)
-    ap.add_argument("--epochs", type=int, default=10)
-    ap.add_argument("--batch_size", type=int, default=8)
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--img_size", type=int, default=384)
-    ap.add_argument("--ckpt", type=str, default="models/fracture_densenet121.pt")
-    args = ap.parse_args()
-
-    torch.backends.cudnn.benchmark = True
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    train_tf, eval_tf = get_transforms(args.img_size)
-    root = Path(args.data_root)
-    train_ds = datasets.ImageFolder(root/"train", transform=train_tf)
-    val_ds   = datasets.ImageFolder(root/"val",   transform=eval_tf)
-    test_ds  = datasets.ImageFolder(root/"test",  transform=eval_tf)
-
-    print("class_to_idx:", train_ds.class_to_idx)
-    idx_normal   = train_ds.class_to_idx.get("normal")
-    idx_fracture = train_ds.class_to_idx.get("fracture")
-    assert idx_normal is not None and idx_fracture is not None, "Klasör adları 'normal' ve 'fracture' olmalı."
-
-    def remap_targets(ds):
-        ds.targets = [0 if t == idx_normal else 1 for t in ds.targets]
-    remap_targets(train_ds); remap_targets(val_ds); remap_targets(test_ds)
-
-    # Balanced sampling (optional but helpful)
-    targets = np.array(train_ds.targets)
-    class_sample_count = np.array([(targets==0).sum(), (targets==1).sum()])  # [normal, fracture]
-    weights = 1. / class_sample_count
-    samples_weight = weights[targets]
-    sampler = WeightedRandomSampler(torch.DoubleTensor(samples_weight), len(samples_weight), replacement=True)
-
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler, num_workers=2, pin_memory=True)
-    val_loader   = DataLoader(val_ds,   batch_size=max(8, args.batch_size), shuffle=False, num_workers=2, pin_memory=True)
-    test_loader  = DataLoader(test_ds,  batch_size=max(8, args.batch_size), shuffle=False, num_workers=2, pin_memory=True)
-
-    model = build_model(args.backbone, args.num_classes).to(device)
-
-    pos = sum(train_ds.targets)
-    neg = len(train_ds.targets) - pos
-    pos_weight = torch.tensor([max(1.0, neg / max(1, pos))], device=device)
-    print(f"train counts -> normal:{neg} fracture:{pos} | pos_weight(BCE): {pos_weight.item():.3f}")
-
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight) if args.num_classes == 1 else nn.CrossEntropyLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    scaler = torch.amp.GradScaler('cuda')
-
-    best_val = -1.0
-    Path(args.ckpt).parent.mkdir(parents=True, exist_ok=True)
-
-    for epoch in range(1, args.epochs + 1):
-        t0 = time.time()
-        tr_loss, tr_f1, tr_auc, _ = epoch_run(model, train_loader, device, criterion, optimizer, scaler, args.num_classes)
-        val_loss, val_f1, val_auc, (vy_true, vy_pred, vy_prob) = epoch_run(model, val_loader,   device, criterion, None, None, args.num_classes)
-        thr, f1_at_thr = best_threshold_for_f1(vy_true, vy_prob)
-        print(f"[val] best thr={thr:.2f} | f1@thr={f1_at_thr:.3f}")
-        scheduler.step()
-        print(f"Epoch {epoch:02d}/{args.epochs} | "
-              f"train loss {tr_loss:.4f} f1 {tr_f1:.3f} auc {tr_auc:.3f} || "
-              f"val loss {val_loss:.4f} f1 {val_f1:.3f} auc {val_auc:.3f} | "
-              f"{time.time()-t0:.1f}s")
-
-        score = val_f1 if not math.isnan(val_f1) else 0.0
-        if score > best_val:
-            best_val = score
-            torch.save({
-                "model_state": model.state_dict(),
-                "backbone": args.backbone,
-                "num_classes": args.num_classes,
-                "img_size": args.img_size,
-                "class_names": ["normal","fracture"],
-                "best_thr": thr,
-            }, args.ckpt)
-            print(f"→ En iyi model güncellendi: {args.ckpt} (val_f1={val_f1:.3f})")
-
-    print("\n=== TEST ===")
-    ckpt = torch.load(args.ckpt, map_location=device)
-    best_thr = ckpt.get("best_thr", 0.5)
-    model = build_model(ckpt["backbone"], ckpt["num_classes"]).to(device)
-    model.load_state_dict(ckpt["model_state"])
-
-    _, _, _, (y_true, _y_pred_unused, y_prob) = epoch_run(model, test_loader, device, criterion, None, None, args.num_classes)
-    y_pred = (np.array(y_prob) >= best_thr).astype(int)
-    print(f"Using best_thr={best_thr:.2f}")
-    print("Classification report:\n", classification_report(y_true, y_pred, target_names=["normal","fracture"], digits=3))
-    print("Confusion matrix:\n", confusion_matrix(y_true, y_pred))
-    try:
-        print("Test AUC:", roc_auc_score(y_true, y_prob))
-    except Exception:
-        pass
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__": run()

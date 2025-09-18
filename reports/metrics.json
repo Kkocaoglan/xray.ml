@@ -1,0 +1,35 @@
+{
+  "roc_auc": 0.5774692813079894,
+  "pr_ap": 0.4903720771623483,
+  "brier": 0.24990131188816642,
+  "threshold_youden": 0.4992907643318176,
+  "threshold_f1": 0.05,
+  "classification_report": {
+    "normal": {
+      "precision": 0.6210995542347697,
+      "recall": 0.532484076433121,
+      "f1-score": 0.5733882030178327,
+      "support": 785.0
+    },
+    "fracture": {
+      "precision": 0.5087014725568942,
+      "recall": 0.5984251968503937,
+      "f1-score": 0.5499276410998553,
+      "support": 635.0
+    },
+    "accuracy": 0.5619718309859155,
+    "macro avg": {
+      "precision": 0.564900513395832,
+      "recall": 0.5654546366417574,
+      "f1-score": 0.561657922058844,
+      "support": 1420.0
+    },
+    "weighted avg": {
+      "precision": 0.5708370317943112,
+      "recall": 0.5619718309859155,
+      "f1-score": 0.5628970362446526,
+      "support": 1420.0
+    }
+  },
+  "temperature": 0.5
+}
